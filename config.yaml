@@ -1,0 +1,53 @@
+# 微信派单 Demo5 配置文件
+
+# 群名配置（必须与微信群名完全一致）
+groups:
+  customer: "客户调度群"       # 客户群：发调度需求
+  driver: "司机派单群"         # 司机群：发任务通知
+  internal: "内部运维群"       # 内部群：日志/告警/转人工
+
+# 触发规则（强约束）
+trigger:
+  agent_mention: "@调度代理"   # @的代理号名称
+  keyword: "调度："            # 必须包含的关键词
+
+# 结构化解析
+parser:
+  confidence_threshold: 0.6   # 置信度阈值，低于此值转人工
+  max_retries: 1              # 解析失败重试次数
+
+# 追问配置
+clarify:
+  max_questions: 2            # 最多追问次数
+  required_fields:            # 必填字段（缺失则追问）
+    - origin                  # 装货地址/起点
+    - destination             # 卸货地址/终点
+
+# LLM 配置（DashScope）
+llm:
+  # VL 模型（视觉规划）
+  vl_model: "qwen-vl-plus"
+  # 文本模型（业务解析）
+  text_model: "qwen-max"
+  timeout: 60
+
+# Computer Use 配置
+computer_use:
+  max_steps_per_task: 15      # 每个子任务最大步数
+  action_whitelist:           # 允许的动作类型
+    - click
+    - type
+    - key
+    - scroll
+    - wait
+  verify_send: true           # 发送后是否验证
+
+# 数据库
+database:
+  path: "data/tasks.db"
+
+# 日志
+logging:
+  level: "INFO"
+  file: "logs/wechat_agent.log"
+

@@ -1,0 +1,78 @@
+# ============================================================
+# WeChat Agent Demo5 - .gitignore
+# ============================================================
+
+# --------------------
+# Python / FastAPI
+# --------------------
+__pycache__/
+*.py[cod]
+*$py.class
+
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# 虚拟环境
+.venv/
+venv/
+ENV/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# --------------------
+# 环境变量 / 本地配置（避免提交密钥）
+# --------------------
+.env
+.env.*
+!.env.example
+!.env.template
+
+config.local.yml
+config.local.yaml
+
+# --------------------
+# 日志 / 运行产物
+# --------------------
+*.log
+logs/
+!logs/.gitkeep
+
+# 数据库（SQLite）
+*.db
+*.sqlite
+*.sqlite3
+data/*.db
+data/*.sqlite*
+
+# --------------------
+# Node / Vite / React (web/)
+# --------------------
+node_modules/
+web/node_modules/
+web/dist/
+web/.vite/
+
+*.tsbuildinfo
+
+# --------------------
+# IDE / OS
+# --------------------
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+*.swp
+*~
