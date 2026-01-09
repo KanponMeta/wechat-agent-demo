@@ -50,8 +50,8 @@ class ActionType(str, Enum):
 class ClickAction(BaseModel):
     """点击动作"""
     action: str = ActionType.CLICK
-    x: int = Field(..., description="点击 X 坐标（相对于微信窗口）")
-    y: int = Field(..., description="点击 Y 坐标（相对于微信窗口）")
+    x: int = Field(..., description="点击 X 坐标（相对于观测截图，即 window_meta 左上角）")
+    y: int = Field(..., description="点击 Y 坐标（相对于观测截图，即 window_meta 左上角）")
     button: str = Field(default="left", description="鼠标按键：left/right/middle")
     double: bool = Field(default=False, description="是否双击")
 
@@ -72,8 +72,8 @@ class KeyAction(BaseModel):
 class ScrollAction(BaseModel):
     """滚动动作"""
     action: str = ActionType.SCROLL
-    x: int = Field(default=0, description="滚动位置 X")
-    y: int = Field(default=0, description="滚动位置 Y")
+    x: int = Field(default=0, description="滚动位置 X（相对于观测截图）")
+    y: int = Field(default=0, description="滚动位置 Y（相对于观测截图）")
     delta: int = Field(..., description="滚动量（正数向下，负数向上）")
 
 
@@ -127,11 +127,11 @@ class MessageReceivedMessage(BaseModel):
 
 
 class WindowMeta(BaseModel):
-    """窗口元数据"""
-    left: int = Field(..., description="窗口左边界")
-    top: int = Field(..., description="窗口上边界")
-    width: int = Field(..., description="窗口宽度")
-    height: int = Field(..., description="窗口高度")
+    """截图区域元数据（主屏整屏或微信窗口）"""
+    left: int = Field(..., description="截图区域左边界（屏幕坐标）")
+    top: int = Field(..., description="截图区域上边界（屏幕坐标）")
+    width: int = Field(..., description="截图区域宽度")
+    height: int = Field(..., description="截图区域高度")
     scale: float = Field(default=1.0, description="缩放比例")
 
 
@@ -140,8 +140,8 @@ class ObservationMessage(BaseModel):
     type: str = AgentMessageType.OBSERVATION
     agent_id: str = Field(..., description="Agent 标识")
     command_id: str = Field(..., description="对应的指令ID")
-    screenshot_base64: str = Field(..., description="截图 PNG base64 编码")
-    window_meta: WindowMeta = Field(..., description="窗口元数据")
+    screenshot_base64: str = Field(..., description="截图 PNG base64 编码（主屏整屏）")
+    window_meta: WindowMeta = Field(..., description="截图区域元数据（坐标系原点）")
     current_chat: Optional[str] = Field(default=None, description="当前聊天名称")
     timestamp: datetime = Field(default_factory=datetime.now)
 

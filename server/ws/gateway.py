@@ -40,6 +40,7 @@ from shared.protocol import (
     ServerMessageType,
 )
 from server.config import get_settings
+from server.utils.debug_log import dbglog
 
 
 @dataclass
@@ -381,6 +382,33 @@ class AgentGateway:
         command_id = data.get("command_id", "")
         success = data.get("success", False)
         error = data.get("error")
+
+        # region debug-log
+        first_error = None
+        try:
+            _data_obj = data.get("data") if isinstance(data, dict) else None
+            if isinstance(_data_obj, dict):
+                _errs = _data_obj.get("errors")
+                if isinstance(_errs, list) and len(_errs) > 0:
+                    first_error = _errs[0]
+        except Exception:
+            first_error = None
+        dbglog(
+            hypothesisId="H4",
+            location="server/ws/gateway.py:_handle_command_result",
+            message="command_result received",
+            data={
+                "agent_id": conn.agent_id,
+                "command_id": command_id,
+                "success": success,
+                "has_error": bool(error),
+                "error_preview": (str(error)[:160] if error else None),
+                # 仅记录少量调试字段，避免日志过大/泄露
+                "data_keys": sorted(list((data.get("data") or {}).keys())) if isinstance(data.get("data"), dict) else None,
+                "first_error": first_error,
+            },
+        )
+        # endregion
         
         if success:
             logger.info(f"[GATEWAY] ◀ Agent {conn.agent_id} 指令完成: {command_id[:16]} ✓")
@@ -415,20 +443,59 @@ class AgentGateway:
         command_id = data.get("command_id", "")
         window_meta = data.get("window_meta", {})
         screenshot_base64 = data.get("screenshot_base64") or ""
+
+        # region debug-log
+        dbglog(
+            hypothesisId="H1",
+            location="server/ws/gateway.py:_handle_observation",
+            message="observation received (meta)",
+            data={
+                "agent_id": conn.agent_id,
+                "command_id": command_id,
+                "window_meta": {
+                    "left": (window_meta or {}).get("left"),
+                    "top": (window_meta or {}).get("top"),
+                    "width": (window_meta or {}).get("width"),
+                    "height": (window_meta or {}).get("height"),
+                    "scale": (window_meta or {}).get("scale"),
+                },
+                "screenshot_kb": (len(screenshot_base64) // 1024) if screenshot_base64 else 0,
+            },
+        )
+        # endregion
         
         logger.info(f"[GATEWAY] ◀ Agent {conn.agent_id} 观测结果: {command_id[:16]}")
         if window_meta:
-            logger.debug(f"[GATEWAY]   窗口: {window_meta.get('width', '?')}x{window_meta.get('height', '?')}")
+            logger.debug(f"[GATEWAY]   窗口: {window_meta.get('width', '?')}x{window_meta.get('height', '?')}, scale={window_meta.get('scale', '?')}")
         logger.info(
             f"[GATEWAY]   截图: screenshot_kb={(len(screenshot_base64)//1024) if screenshot_base64 else 0}, "
             f"has_screenshot={bool(screenshot_base64)}"
         )
         
+        # 可选：校验屏幕分辨率（由 Server 配置 expected_screen_width/height 控制）
+        screen_check_error = None
+        try:
+            ew = self.settings.computer_use.expected_screen_width
+            eh = self.settings.computer_use.expected_screen_height
+            if ew > 0 and eh > 0 and window_meta:
+                w = int(window_meta.get("width") or 0)
+                h = int(window_meta.get("height") or 0)
+                if w != ew or h != eh:
+                    screen_check_error = f"屏幕分辨率不匹配: got={w}x{h}, expected={ew}x{eh}"
+                    logger.warning(f"[GATEWAY]   ⚠ {screen_check_error}")
+        except Exception as _e:
+            logger.debug(f"[GATEWAY]   屏幕分辨率校验跳过: {_e}")
+        
         # 构建观测结果
-        success = bool(screenshot_base64)
+        success = bool(screenshot_base64) and screen_check_error is None
+        error_msg = None
+        if not screenshot_base64:
+            error_msg = "screenshot_base64 为空"
+        elif screen_check_error:
+            error_msg = screen_check_error
         observation_result = {
             "success": success,
-            "error": None if success else "screenshot_base64 为空",
+            "error": error_msg,
             "command_id": command_id,
             "received_at": datetime.now().isoformat(),
             "screenshot_base64": screenshot_base64,
@@ -439,13 +506,21 @@ class AgentGateway:
         # 无论是否有 pending future，都更新 last_observation，便于排查/调试
         conn.last_observation = observation_result
 
-        # 可选：保存观测截图到磁盘（调试用）
-        # 环境变量 SERVER_SAVE_OBSERVATIONS=1 开启
-        if screenshot_base64 and os.environ.get("SERVER_SAVE_OBSERVATIONS", "").strip() in {"1", "true", "True"}:
+        # 默认：保存观测截图到磁盘（调试用）
+        # 路径固定为 <project_root>/logs/screenshots/
+        if screenshot_base64:
             try:
-                out_dir = project_root / "logs" / "observations" / conn.agent_id
+                def _safe(s: str) -> str:
+                    return (s or "").replace("/", "_").replace("\\", "_").replace("..", "_")
+
+                out_dir = project_root / "logs" / "screenshots"
                 out_dir.mkdir(parents=True, exist_ok=True)
-                out_path = out_dir / f"{command_id}.png"
+
+                cid = _safe(command_id) or "no_command_id"
+                aid = _safe(conn.agent_id) or "no_agent_id"
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                out_path = out_dir / f"{ts}_{aid}_{cid}.png"
+
                 png_bytes = base64.b64decode(screenshot_base64)
                 out_path.write_bytes(png_bytes)
                 logger.info(f"[GATEWAY]   已保存截图: {out_path}")
@@ -565,6 +640,31 @@ class AgentGateway:
         
         logger.info(f"[WORKFLOW] ▶ 发送动作指令到 Agent: {command_id}")
         logger.info(f"[WORKFLOW]   动作: [{action_summary}] (共{len(actions)}个)")
+
+        # region debug-log
+        dbglog(
+            hypothesisId="H3",
+            location="server/ws/gateway.py:act",
+            message="act send",
+            data={
+                "agent_id": agent_id,
+                "command_id": command_id,
+                "timeout_s": timeout,
+                "actions": [
+                    {
+                        "action": a.get("action", a.get("type")),
+                        "x": a.get("x"),
+                        "y": a.get("y"),
+                        "button": a.get("button"),
+                        "double": a.get("double"),
+                        "text_len": len(a.get("text", "") or ""),
+                        "key": a.get("key"),
+                    }
+                    for a in actions
+                ],
+            },
+        )
+        # endregion
         
         try:
             future = asyncio.get_event_loop().create_future()
@@ -585,6 +685,14 @@ class AgentGateway:
         except asyncio.TimeoutError:
             logger.warning(f"[WORKFLOW] ✗ 动作指令超时 ({timeout}s): {command_id}")
             conn.pending_commands.pop(command_id, None)
+            # region debug-log
+            dbglog(
+                hypothesisId="H4",
+                location="server/ws/gateway.py:act",
+                message="act timeout waiting command_result",
+                data={"agent_id": agent_id, "command_id": command_id, "timeout_s": timeout},
+            )
+            # endregion
             return None
         except Exception as e:
             logger.exception(f"[WORKFLOW] ✗ 执行动作异常: {e}")

@@ -105,8 +105,8 @@ class DispatchHandler:
     2. 解析调度信息（qwen3-max）
     3. 检查置信度（低于阈值转人工）
     4. 检查缺失字段（缺失则追问，最多2问）
-    5. 发送客户群确认
-    6. 发送司机群通知
+    5. 发送司机群通知（派单）
+    6. 发送客户群确认（告知客户已派单）
     7. 发送内部群日志
     8. 更新任务状态
     """
@@ -144,9 +144,9 @@ class DispatchHandler:
         Returns:
             bool: 是否触发了处理
         """
-        # 去重检查
+        # 去重检查（使用数据库持久化，避免重复处理同一条消息）
         if self.deduplicator.is_duplicate(chat_name, content, sender):
-            logger.debug("[DISPATCH] 消息重复，忽略")
+            logger.info(f"[DISPATCH] 消息已处理过（数据库去重），忽略: {content[:50]}...")
             return False
         
         # 标记为已处理
@@ -264,16 +264,8 @@ class DispatchHandler:
         """处理信息齐全的情况"""
         logger.info(f"[DISPATCH] 任务 {task.task_id} 信息齐全，开始通知流程")
         
-        # 生成确认消息
-        reply = self.clarifier.format_complete_confirmation(task, info)
-        
-        # 发送客户群确认
-        logger.info(f"[DISPATCH]   ├─ 发送客户群确认...")
-        await self.notifier.send_to_customer(reply)
-        logger.info(f"[DISPATCH]   ├─ ✓ 客户群确认已发送")
-        
-        # 发送司机群通知
-        logger.info(f"[DISPATCH]   ├─ 发送司机群通知...")
+        # 1. 先发送司机群通知（派单）
+        logger.info(f"[DISPATCH]   ├─ [1/3] 发送司机群通知...")
         await self.notifier.notify_driver(task)
         logger.info(f"[DISPATCH]   ├─ ✓ 司机群通知已发送")
         
@@ -281,8 +273,14 @@ class DispatchHandler:
         task.status = TaskStatus.NOTIFIED_DRIVER
         self.db.update_task_status(task.task_id, TaskStatus.NOTIFIED_DRIVER)
         
-        # 发送内部群日志
-        logger.info(f"[DISPATCH]   ├─ 发送内部群日志...")
+        # 2. 再发送客户群确认（告知客户已派单）
+        reply = self.clarifier.format_complete_confirmation(task, info)
+        logger.info(f"[DISPATCH]   ├─ [2/3] 发送客户群确认...")
+        await self.notifier.send_to_customer(reply)
+        logger.info(f"[DISPATCH]   ├─ ✓ 客户群确认已发送")
+        
+        # 3. 最后发送内部群日志
+        logger.info(f"[DISPATCH]   ├─ [3/3] 发送内部群日志...")
         await self.notifier.notify_internal(
             task=task,
             event_type="NOTIFIED_DRIVER",

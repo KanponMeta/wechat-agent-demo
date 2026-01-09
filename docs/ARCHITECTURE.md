@@ -192,7 +192,7 @@ wechat-agent-demo5/
 
 #### 4.1.1 微信窗口截图模块 (`wechat_window_capture.py`)
 
-**职责：** 定位微信窗口，截取窗口内部区域
+**职责：** 截取主屏整屏或微信窗口区域
 
 **核心类：** `WeChatWindowCapture`
 
@@ -201,10 +201,12 @@ wechat-agent-demo5/
 | 方法 | 功能 |
 |------|------|
 | `find_wechat_window()` | 通过窗口类名查找微信窗口句柄 |
+| `get_primary_screen_rect()` | 获取主显示器矩形区域 |
 | `get_client_rect()` | 获取窗口客户区（内部区域）坐标 |
 | `ensure_wechat_foreground()` | 确保微信窗口在前台（激活状态） |
-| `capture_client_area()` | 截取客户区并返回 PNG 字节 |
-| `capture_to_base64()` | 截取并返回 Base64 编码 |
+| `capture_primary_screen()` | 截取主屏整屏并返回 PNG 字节 |
+| `capture_client_area()` | 截取微信窗口客户区并返回 PNG 字节 |
+| `capture_to_base64()` | 截取并返回 Base64 编码（默认主屏整屏） |
 
 **技术实现：**
 
@@ -224,10 +226,10 @@ wechat-agent-demo5/
 
 | 动作 | 参数 | 说明 |
 |------|------|------|
-| `click` | `x, y, button, double` | 点击指定坐标 |
+| `click` | `x, y, button, double` | 点击指定坐标（相对于观测截图左上角） |
 | `type` | `text, clear_first` | 输入文本 |
 | `key` | `key` | 按键（支持组合键） |
-| `scroll` | `x, y, delta` | 滚动 |
+| `scroll` | `x, y, delta` | 滚动（坐标相对于观测截图左上角） |
 | `wait` | `seconds` | 等待 |
 
 **动作白名单机制：**
@@ -345,6 +347,67 @@ for step in range(max_steps):
     result = await gateway.act(agent_id, [action])
 ```
 
+#### 4.2.2.1 VL 规划器实现对比
+
+项目提供两个 VL 规划器实现，可通过配置切换：
+
+##### 传统实现 (`computer_use_planner.py`)
+
+- **实现方式**：使用 JSON Prompt 让模型输出动作
+- **元素定位**：模型估算元素坐标（归一化 0-1000）
+- **特点**：稳定，但坐标精度有限
+
+```mermaid
+graph LR
+    Screenshot[截图] --> Prompt[JSON Prompt]
+    Prompt --> Model[qwen-vl-plus]
+    Model --> Parse[解析 JSON]
+    Parse --> Action[执行动作]
+```
+
+##### Qwen3 新实现 (`qwen3_computer_use_planner.py`)
+
+- **实现方式**：使用 Qwen3-VL 的 grounding 能力和 tools API
+- **元素定位**：通过 Visual Grounding 精确识别元素边界框
+- **特点**：更高的坐标精度，结构化的工具调用
+
+```mermaid
+graph LR
+    Screenshot[截图] --> Tools[Tools API]
+    Tools --> Model[qwen-vl-plus]
+    Model --> ToolCall[解析 tool_calls]
+    ToolCall --> Grounding[Grounding 定位]
+    Grounding --> BBox[精确边界框]
+    BBox --> Action[执行动作]
+```
+
+**Grounding 定位示例：**
+
+```
+输入: "在这张微信截图中，找到【微信搜索框】的位置"
+输出: "微信搜索框位于屏幕左上方，<box>(85,52),(245,78)</box>"
+```
+
+**配置切换：**
+
+```yaml
+# config.yaml
+computer_use:
+  use_qwen3_planner: false  # true=使用新实现，false=使用传统实现
+  use_grounding: true       # （新实现）是否使用 grounding 定位
+  use_tools_api: true       # （新实现）是否使用 tools API
+```
+
+**工厂函数使用：**
+
+```python
+from server.services import create_computer_use_planner, create_computer_use_task
+
+# 根据配置自动选择实现
+planner = create_computer_use_planner()
+task = create_computer_use_task(gateway, planner)
+```
+
 #### 4.2.3 业务解析器 (`dispatch_parser.py`)
 
 **职责：** 调用 qwen3-max 提取结构化调度信息
@@ -432,16 +495,18 @@ class AgentGateway:
   "type": "observation",
   "agent_id": "agent-001",
   "command_id": "obs-abc123",
-  "screenshot_base64": "iVBORw0KGgo...",
+  "screenshot_base64": "iVBORw0KGgo...",  // 主屏整屏截图
   "window_meta": {
-    "left": 100,
-    "top": 100,
-    "width": 1024,
-    "height": 768,
+    "left": 0,       // 截图区域左边界（主屏为0）
+    "top": 0,        // 截图区域上边界（主屏为0）
+    "width": 1920,   // 截图区域宽度
+    "height": 1080,  // 截图区域高度
     "scale": 1.0
   }
 }
 ```
+
+**说明：** 动作坐标 (x, y) 相对于 window_meta 左上角，默认截取主屏整屏时等于屏幕坐标。
 
 #### 动作指令
 

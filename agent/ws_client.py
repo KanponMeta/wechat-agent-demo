@@ -8,10 +8,12 @@ WebSocket 客户端 - 与服务器通信
 """
 import asyncio
 import json
+import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 from loguru import logger
 
@@ -22,19 +24,6 @@ try:
 except ImportError:
     HAS_WEBSOCKETS = False
     logger.warning("websockets 库未安装")
-
-# 检测真实依赖
-try:
-    import uiautomation
-    HAS_UIA = True
-except ImportError:
-    HAS_UIA = False
-
-try:
-    import pywinauto
-    HAS_PYWINAUTO = True
-except ImportError:
-    HAS_PYWINAUTO = False
 
 try:
     import mss
@@ -100,6 +89,44 @@ class AgentWSClient:
             process_name=self.config.wechat_process_name,
         )
         self.action_executor = UIActionExecutor()
+        # 最近一次截图元数据（用于 action_worker 做 DPI/scale 坐标映射）
+        self._last_window_meta: Optional[dict] = None
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 截图策略
+    # - 固定使用主屏整屏截图（窗口位置由 VL 在整屏中识别/推测）
+    # - scale/width/height 由 Agent 自动探测并上报（不依赖手工配置）
+    # - 分辨率校验在 Server 侧完成（SERVER_COMPUTER_USE__EXPECTED_SCREEN_WIDTH/HEIGHT）
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _normalize_window_meta(self, window_meta: dict, *, context: str) -> Tuple[dict, Optional[str]]:
+        """
+        规范化 window_meta：
+        - scale/width/height 由 wechat_window_capture 自动探测
+        - 这里仅做保底处理（若 capture 端未提供 scale 则默认 1.0）
+        """
+        wm = dict(window_meta or {})
+        try:
+            wm["scale"] = float(wm.get("scale") or 1.0)
+        except Exception:
+            wm["scale"] = 1.0
+        return wm, None
+
+    def _cache_window_meta_and_update_offset(self, window_meta: dict):
+        """缓存 window_meta，并更新动作执行器的窗口偏移量（用于 click 坐标映射）"""
+        try:
+            self._last_window_meta = window_meta
+        except Exception:
+            self._last_window_meta = None
+
+        try:
+            self.action_executor.set_window_offset(
+                window_meta.get("left", 0),
+                window_meta.get("top", 0),
+            )
+        except Exception:
+            # 不影响主流程；真正执行动作使用 action_worker 里的 offset
+            pass
     
     @property
     def is_connected(self) -> bool:
@@ -213,13 +240,14 @@ class AgentWSClient:
         
         # 基于真实依赖检测设置能力（不引入决策逻辑）
         self.capabilities = AgentCapabilities(
-            has_uia=HAS_UIA,
-            has_pywinauto=HAS_PYWINAUTO,
+            # 约束：Agent 不使用 uiautomation/pywinauto（仅 UI 动作用 pyautogui；截图用 mss）
+            has_uia=False,
+            has_pywinauto=False,
             wechat_running=wechat_running,
             can_screenshot=HAS_MSS,
         )
         
-        logger.info(f"Agent 能力检测: UIA={HAS_UIA}, pywinauto={HAS_PYWINAUTO}, mss={HAS_MSS}, 微信={wechat_running}")
+        logger.info(f"Agent 能力检测: UIA=False, pywinauto=False, mss={HAS_MSS}, 微信={wechat_running}")
         
         hello = HelloMessage(
             agent_id=self.config.agent_id,
@@ -291,6 +319,8 @@ class AgentWSClient:
             )
         except asyncio.TimeoutError:
             fg_success, fg_error = False, "ensure_wechat_foreground 超时"
+        except Exception as e:
+            fg_success, fg_error = False, f"ensure_wechat_foreground 异常: {e}"
         if not fg_success:
             self.capabilities.wechat_running = False
             logger.warning(f"[READY]   ├─ ✗ 前台激活失败: {fg_error}")
@@ -303,22 +333,27 @@ class AgentWSClient:
         # 步骤2：截图验证
         logger.info("[READY]   ├─ 步骤2: 截图验证...")
         try:
+            use_primary = True
             result = await self._run_blocking(
                 "capture_to_base64(ready)",
-                self.window_capture.capture_to_base64,
+                lambda: self.window_capture.capture_to_base64(use_primary_screen=use_primary),
                 timeout=8.0,
             )
         except asyncio.TimeoutError:
             result = None
+        except Exception as e:
+            logger.warning(f"[READY]   ├─ ✗ 截图异常: {e}")
+            result = None
         
         if result:
             screenshot_base64, window_meta = result
-            
-            # 更新动作执行器的窗口偏移量
-            self.action_executor.set_window_offset(
-                window_meta["left"],
-                window_meta["top"]
-            )
+            window_meta, err = self._normalize_window_meta(window_meta, context="ready")
+            if err:
+                logger.warning(f"[READY]   ├─ ✗ {err}")
+                logger.warning("[READY]   └─ 跳过就绪上报，等待后续 observe 指令")
+                return
+
+            self._cache_window_meta_and_update_offset(window_meta)
             
             # 发送就绪 observation（command_id="ready"）
             obs = ObservationMessage(
@@ -426,6 +461,8 @@ class AgentWSClient:
             )
         except asyncio.TimeoutError:
             fg_success, fg_error = False, "ensure_wechat_foreground 超时"
+        except Exception as e:
+            fg_success, fg_error = False, f"ensure_wechat_foreground 异常: {e}"
         if not fg_success:
             self.capabilities.wechat_running = False
             logger.error(f"[WORKFLOW]   └─ ✗ 前台激活失败: {fg_error}")
@@ -438,22 +475,27 @@ class AgentWSClient:
         
         logger.info("[WORKFLOW]   ├─ 步骤2: 截取微信窗口...")
         try:
+            use_primary = True
             result = await self._run_blocking(
                 f"capture_to_base64(observe:{command_id[:12]})",
-                self.window_capture.capture_to_base64,
+                lambda: self.window_capture.capture_to_base64(use_primary_screen=use_primary),
                 timeout=8.0,
             )
         except asyncio.TimeoutError:
             result = None
+        except Exception as e:
+            logger.error(f"[WORKFLOW]   └─ ✗ 截图异常: {e}")
+            result = None
         
         if result:
             screenshot_base64, window_meta = result
-            
-            # 更新动作执行器的窗口偏移量
-            self.action_executor.set_window_offset(
-                window_meta["left"],
-                window_meta["top"]
-            )
+            window_meta, err = self._normalize_window_meta(window_meta, context="observe")
+            if err:
+                logger.error(f"[WORKFLOW]   └─ ✗ {err}")
+                await self._send_command_result(command_id, False, err)
+                return
+
+            self._cache_window_meta_and_update_offset(window_meta)
             
             obs = ObservationMessage(
                 agent_id=self.config.agent_id,
@@ -493,6 +535,8 @@ class AgentWSClient:
             )
         except asyncio.TimeoutError:
             fg_success, fg_error = False, "ensure_wechat_foreground 超时"
+        except Exception as e:
+            fg_success, fg_error = False, f"ensure_wechat_foreground 异常: {e}"
         if not fg_success:
             self.capabilities.wechat_running = False
             logger.error(f"[WORKFLOW]   └─ ✗ 前台激活失败: {fg_error}")
@@ -506,11 +550,58 @@ class AgentWSClient:
         # 执行动作
         logger.info("[WORKFLOW]   ├─ 步骤2: 执行UI动作...")
         try:
+            # 关键：隔离执行动作到独立子进程，避免任何 UI 库卡死导致主进程无法回包
+            def _run_actions_isolated():
+                payload = {
+                    "window_offset": [self.action_executor.window_offset[0], self.action_executor.window_offset[1]],
+                    "window_meta": (getattr(self, "_last_window_meta", None) or {}),
+                    "actions": actions,
+                }
+                try:
+                    cp = subprocess.run(
+                        [sys.executable, "-m", "agent.action_worker"],
+                        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=8.0,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    return {
+                        "success": False,
+                        "completed": 0,
+                        "total": len(actions),
+                        "errors": [{"index": 0, "action": "act", "error": "action_worker 超时"}],
+                    }
+                except Exception as e:
+                    return {
+                        "success": False,
+                        "completed": 0,
+                        "total": len(actions),
+                        "errors": [{"index": 0, "action": "act", "error": f"action_worker 异常: {e}"}],
+                    }
+                out = (cp.stdout or b"").decode("utf-8", errors="replace").strip()
+                if not out:
+                    return {
+                        "success": False,
+                        "completed": 0,
+                        "total": len(actions),
+                        "errors": [{"index": 0, "action": "act", "error": f"action_worker no output (exit_code={cp.returncode})"}],
+                    }
+                try:
+                    return json.loads(out)
+                except Exception:
+                    return {
+                        "success": False,
+                        "completed": 0,
+                        "total": len(actions),
+                        "errors": [{"index": 0, "action": "act", "error": f"action_worker invalid json (exit_code={cp.returncode})"}],
+                    }
+
             result = await self._run_blocking(
-                f"execute_actions(act:{command_id[:12]})",
-                self.action_executor.execute_actions,
-                actions,
-                timeout=10.0,
+                f"execute_actions_isolated(act:{command_id[:12]})",
+                _run_actions_isolated,
+                timeout=9.0,
             )
         except asyncio.TimeoutError:
             # 关键：即使动作执行卡住，也要及时回包，避免 server 30s 超时后误判“假装执行”
@@ -519,6 +610,13 @@ class AgentWSClient:
                 "completed": 0,
                 "total": len(actions),
                 "errors": [{"index": 0, "action": "act", "error": "execute_actions 超时"}],
+            }
+        except Exception as e:
+            result = {
+                "success": False,
+                "completed": 0,
+                "total": len(actions),
+                "errors": [{"index": 0, "action": "act", "error": f"execute_actions 异常: {e}"}],
             }
         
         if result["success"]:
@@ -531,15 +629,25 @@ class AgentWSClient:
             # 执行后立即截图
             logger.info("[WORKFLOW]   ├─ 步骤3: 执行后截图...")
             try:
+                use_primary = True
                 obs_result = await self._run_blocking(
                     f"capture_to_base64(after_act:{command_id[:12]})",
-                    self.window_capture.capture_to_base64,
+                    lambda: self.window_capture.capture_to_base64(use_primary_screen=use_primary),
                     timeout=8.0,
                 )
             except asyncio.TimeoutError:
                 obs_result = None
+            except Exception as e:
+                logger.warning(f"[WORKFLOW]   ├─ ✗ 执行后截图异常: {e}")
+                obs_result = None
             if obs_result:
                 screenshot_base64, window_meta = obs_result
+                window_meta, err = self._normalize_window_meta(window_meta, context="after_act")
+                if err:
+                    # act 已完成：不回滚、不失败；仅记录告警并继续附带 observation（便于排查）
+                    logger.warning(f"[WORKFLOW]   ├─ ⚠ {err}")
+
+                self._cache_window_meta_and_update_offset(window_meta)
                 observation = {
                     "screenshot_base64": screenshot_base64,
                     "window_meta": window_meta,
@@ -553,7 +661,12 @@ class AgentWSClient:
             command_id,
             result["success"],
             "; ".join([e["error"] for e in result["errors"]]) if result["errors"] else None,
-            data={"completed": result["completed"], "total": result["total"]},
+            data={
+                "completed": result.get("completed"),
+                "total": result.get("total"),
+                # 带上错误详情（只用于调试定位 click 为什么失败/超时；不包含敏感信息）
+                "errors": result.get("errors"),
+            },
             observation=observation
         )
     

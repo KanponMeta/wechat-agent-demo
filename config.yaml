@@ -41,6 +41,16 @@ computer_use:
     - scroll
     - wait
   verify_send: true           # 发送后是否验证
+  
+  # Qwen3 Planner 配置（新实现）
+  use_qwen3_planner: false    # 是否使用 Qwen3 grounding planner（true=新实现，false=旧实现）
+  use_grounding: true         # （Qwen3 planner）是否使用 grounding 定位元素
+  use_tools_api: true         # （Qwen3 planner）是否使用 tools API
+  
+  # Qwen3 Planner 配置（新实现）
+  use_qwen3_planner: false    # 是否使用 Qwen3 grounding planner（默认关闭，测试后再开启）
+  use_grounding: true         # （Qwen3 专用）是否使用 grounding 能力定位元素
+  use_tools_api: true         # （Qwen3 专用）是否使用 tools API 进行结构化规划
 
 # 数据库
 database:

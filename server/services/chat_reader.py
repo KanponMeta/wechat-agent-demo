@@ -61,17 +61,17 @@ CHAT_READER_PROMPT = """你是一个微信截图分析助手。请仔细分析�
 请严格按照以下 JSON 格式输出，不要有任何其他内容：
 
 ```json
-{
+{{
   "chat_name": "群名或联系人名称",
   "full_text": "截图中可见文字的尽量完整抄写（可多行）",
   "messages": [
-    {
+    {{
       "sender": "发送者昵称",
       "content": "消息内容",
       "is_self": false
-    }
+    }}
   ]
-}
+}}
 ```
 
 注意事项：

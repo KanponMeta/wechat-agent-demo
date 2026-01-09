@@ -360,8 +360,9 @@ PATCH /api/tasks/{task_id}/status
 ```
 
 **坐标说明:**
-- `x`, `y` 是相对于微信窗口左上角的像素坐标
-- 不是相对于屏幕的坐标
+- `x`, `y` 是相对于观测截图（window_meta）左上角的像素坐标
+- 默认截取主屏整屏，因此坐标等于屏幕坐标
+- window_meta.left 和 window_meta.top 表示截图区域在屏幕中的位置
 
 #### Type (输入文本)
 

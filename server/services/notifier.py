@@ -12,7 +12,6 @@ from server.config import get_settings
 from server.db import get_db
 from server.db.models import Task
 from .clarifier import Clarifier
-from .computer_use_planner import ComputerUsePlanner, ComputerUseTask
 
 if TYPE_CHECKING:
     from server.ws.gateway import AgentGateway
@@ -30,7 +29,9 @@ class Notifier:
         self.db = get_db()
         self._gateway = gateway
         self.clarifier = Clarifier()
-        self.planner = ComputerUsePlanner()
+        # 延迟导入避免循环依赖
+        from . import create_computer_use_planner
+        self.planner = create_computer_use_planner()
     
     def set_gateway(self, gateway: "AgentGateway"):
         """设置 WebSocket 网关"""
@@ -74,10 +75,22 @@ class Notifier:
             logger.error("没有可用的 Agent，无法发送消息")
             return False
         
-        # 构建任务目标
-        goal = f"切换到群聊「{chat_name}」，然后发送以下消息：\n{message}"
+        # 构建任务目标（详细描述操作步骤，确保模型正确执行）
+        goal = f"""切换到群聊「{chat_name}」并发送消息。
+
+操作步骤：
+1. 在左侧聊天列表找到并点击「{chat_name}」进入该群聊
+2. 点击微信窗口底部的输入框（让输入框获得焦点）
+3. 输入以下消息内容：
+{message}
+4. 点击输入框右侧的「发送(S)」按钮发送消息
+5. 确认消息发送成功后，done
+
+注意：必须先点击输入框获得焦点，再输入文字，最后点击发送按钮。"""
         
-        task = ComputerUseTask(self._gateway, self.planner)
+        # 延迟导入避免循环依赖
+        from . import create_computer_use_task
+        task = create_computer_use_task(self._gateway, self.planner)
         success, result_msg = await task.execute(agent_id, goal)
         
         if success:

@@ -17,7 +17,7 @@ class GroupsConfig(BaseModel):
 
 class TriggerConfig(BaseModel):
     """触发规则配置"""
-    agent_mention: str = Field(default="@调度代理", description="@的代理号名称")
+    agent_mention: str = Field(default="@调度助手", description="@的代理号名称")
     keyword: str = Field(default="调度：", description="触发关键词")
 
 
@@ -38,9 +38,20 @@ class ClarifyConfig(BaseModel):
 
 class LLMConfig(BaseModel):
     """LLM 配置"""
-    vl_model: str = Field(default="qwen-vl-plus", description="VL 模型名称")
+    vl_model: str = Field(default="qwen3-vl-plus", description="VL 模型名称")
     text_model: str = Field(default="qwen-max", description="文本模型名称")
     timeout: int = Field(default=60, description="超时时间")
+
+
+class PollerConfig(BaseModel):
+    """轮询器配置（ChatPoller 状态机）"""
+    idle_interval: float = Field(default=5.0, description="空闲时轮询间隔（秒）")
+    busy_retry_interval: float = Field(default=1.0, description="忙时重试间隔（秒）")
+    no_agent_retry_interval: float = Field(default=2.0, description="无可用 Agent 时重试间隔（秒）")
+    max_enter_group_retries: int = Field(default=2, description="进入群重试上限")
+    max_scroll_bottom_retries: int = Field(default=3, description="滚到底重试上限")
+    max_recover_retries: int = Field(default=2, description="UI 回退重试上限")
+    use_vl_checker: bool = Field(default=True, description="是否使用 VL 校验器（False 则降级为最小模式）")
 
 
 class ComputerUseConfig(BaseModel):
@@ -51,7 +62,41 @@ class ComputerUseConfig(BaseModel):
         description="允许的动作类型"
     )
     verify_send: bool = Field(default=True, description="发送后是否验证")
-
+    
+    # Qwen3 Planner 相关配置
+    use_qwen3_planner: bool = Field(
+        default=True,
+        description="是否使用新的 Qwen3 grounding planner（False 则使用旧实现）"
+    )
+    use_grounding: bool = Field(
+        default=True,
+        description="（Qwen3 planner 专用）是否使用 grounding 能力定位元素"
+    )
+    use_tools_api: bool = Field(
+        default=True,
+        description="（Qwen3 planner 专用）是否使用 tools API 进行结构化规划"
+    )
+    
+    # 动作执行后等待 UI 稳定的时间（秒）
+    action_settle_delay: float = Field(
+        default=2.0,
+        description="动作执行后等待 UI 稳定的时间（秒），让微信界面响应完成"
+    )
+    # 点击动作后的额外等待时间（因为点击通常会触发界面切换）
+    click_settle_delay: float = Field(
+        default=3.0,
+        description="点击动作后的额外等待时间（秒），点击通常会触发界面切换需要更长时间"
+    )
+    
+    # 屏幕分辨率校验（可选：用于确保 Agent 上报的截图分辨率与预期一致）
+    expected_screen_width: int = Field(
+        default=0,
+        description="期望 Agent 主屏截图宽度（0 表示不校验）"
+    )
+    expected_screen_height: int = Field(
+        default=0,
+        description="期望 Agent 主屏截图高度（0 表示不校验）"
+    )
 
 class DatabaseConfig(BaseModel):
     """数据库配置"""
@@ -94,6 +139,7 @@ class ServerSettings(BaseSettings):
     clarify: ClarifyConfig = Field(default_factory=ClarifyConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     computer_use: ComputerUseConfig = Field(default_factory=ComputerUseConfig)
+    poller: PollerConfig = Field(default_factory=PollerConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     
     class Config:

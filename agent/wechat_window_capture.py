@@ -1,7 +1,9 @@
 """
 微信窗口截图模块
 
-只截取微信窗口内部区域，减少干扰信息
+支持两种截图模式：
+1. 主屏整屏截图（默认）：截取 Windows 主显示器整个屏幕
+2. 微信窗口截图（可选）：只截取微信窗口客户区
 """
 import base64
 import ctypes
@@ -41,6 +43,10 @@ SWP_SHOWWINDOW = 0x0040
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
 
+# GetSystemMetrics 常量（用于获取主屏尺寸）
+SM_CXSCREEN = 0  # 主屏宽度
+SM_CYSCREEN = 1  # 主屏高度
+
 
 class WindowRect:
     """窗口矩形区域"""
@@ -52,6 +58,8 @@ class WindowRect:
         self.height = height
     
     def to_dict(self) -> dict:
+        # scale 固定为 1.0：
+        # 因为 action_worker 已设置 DPI Awareness，截图和点击坐标都是物理像素，无需缩放。
         return {
             "left": self.left,
             "top": self.top,
@@ -237,36 +245,6 @@ class WeChatWindowCapture:
                 f"class={cls}, proc={proc}, title={title}"
             )
             return best_hwnd
-
-        # 3) pywinauto 兜底（如果安装了）
-        try:
-            import pywinauto  # type: ignore
-
-            # 优先 UIA（更稳定识别现代 UI）
-            try:
-                app = pywinauto.Application(backend="uia").connect(path=self.process_name)
-                win = app.top_window()
-                hwnd = int(win.handle)
-                if hwnd:
-                    self._hwnd = hwnd
-                    logger.debug(f"[WINDOW] pywinauto(UIA) 命中: hwnd={hwnd}")
-                    return hwnd
-            except Exception:
-                pass
-
-            # fallback win32 backend
-            try:
-                app = pywinauto.Application(backend="win32").connect(path=self.process_name)
-                win = app.top_window()
-                hwnd = int(win.handle)
-                if hwnd:
-                    self._hwnd = hwnd
-                    logger.debug(f"[WINDOW] pywinauto(win32) 命中: hwnd={hwnd}")
-                    return hwnd
-            except Exception:
-                pass
-        except Exception:
-            pass
 
         logger.warning(
             f"未找到微信窗口（window_class={self.window_class}, process_name={self.process_name}）"
@@ -488,6 +466,70 @@ class WeChatWindowCapture:
                 if target_thread_id != current_thread_id:
                     self.user32.AttachThreadInput(current_thread_id, target_thread_id, False)
     
+    def get_primary_screen_rect(self) -> WindowRect:
+        """
+        获取主显示器（Primary Monitor）的矩形区域
+        
+        使用 Win32 GetSystemMetrics 获取主屏宽高，
+        主屏左上角固定为 (0, 0)。
+        
+        Returns:
+            WindowRect: 主屏矩形 (left=0, top=0, width, height)
+        """
+        width = self.user32.GetSystemMetrics(SM_CXSCREEN)
+        height = self.user32.GetSystemMetrics(SM_CYSCREEN)
+        result = WindowRect(left=0, top=0, width=width, height=height)
+        logger.debug(f"主屏尺寸: {result}")
+        return result
+    
+    def capture_primary_screen(self) -> Optional[Tuple[bytes, WindowRect]]:
+        """
+        截取主显示器整个屏幕
+        
+        Returns:
+            Tuple[bytes, WindowRect]: (PNG 图片字节, 屏幕元数据) 或 None
+        """
+        if not HAS_MSS:
+            logger.error("mss 库未安装，无法截图")
+            return None
+        
+        # 获取主屏矩形
+        rect = self.get_primary_screen_rect()
+        
+        # 验证尺寸
+        if rect.width <= 0 or rect.height <= 0:
+            logger.error(f"主屏尺寸无效: {rect}")
+            return None
+        
+        # 使用 mss 截取主屏
+        try:
+            with mss.mss() as sct:
+                monitor = {
+                    "left": rect.left,
+                    "top": rect.top,
+                    "width": rect.width,
+                    "height": rect.height,
+                }
+                
+                screenshot = sct.grab(monitor)
+                
+                # 转换为 PNG 字节
+                if HAS_PIL:
+                    img = Image.frombytes("RGB", screenshot.size, screenshot.bgra, "raw", "BGRX")
+                    buffer = BytesIO()
+                    img.save(buffer, format="PNG", optimize=True)
+                    png_bytes = buffer.getvalue()
+                else:
+                    # 使用 mss 内置的 PNG 转换
+                    png_bytes = mss.tools.to_png(screenshot.rgb, screenshot.size)
+                
+                logger.info(f"主屏截图成功: {rect.width}x{rect.height}, {len(png_bytes)} bytes")
+                return png_bytes, rect
+                
+        except Exception as e:
+            logger.exception(f"主屏截图失败: {e}")
+            return None
+    
     def capture_client_area(self) -> Optional[Tuple[bytes, WindowRect]]:
         """
         截取微信窗口客户区（内部内容）
@@ -546,15 +588,23 @@ class WeChatWindowCapture:
         except Exception as e:
             logger.exception(f"截图失败: {e}")
             return None
-    
-    def capture_to_base64(self) -> Optional[Tuple[str, dict]]:
+
+    def capture_to_base64(self, use_primary_screen: bool = True) -> Optional[Tuple[str, dict]]:
         """
-        截取微信窗口并返回 base64 编码
+        截取屏幕并返回 base64 编码
+        
+        Args:
+            use_primary_screen: 是否截取主屏整屏（默认 True）。
+                               设为 False 时截取微信窗口客户区。
         
         Returns:
-            Tuple[str, dict]: (base64 编码的 PNG, 窗口元数据) 或 None
+            Tuple[str, dict]: (base64 编码的 PNG, 窗口/屏幕元数据) 或 None
         """
-        result = self.capture_client_area()
+        if use_primary_screen:
+            result = self.capture_primary_screen()
+        else:
+            result = self.capture_client_area()
+        
         if not result:
             return None
         
@@ -570,24 +620,30 @@ if __name__ == "__main__":
     
     capture = WeChatWindowCapture()
     
-    if not capture.is_wechat_running():
-        print("微信未运行")
-        sys.exit(1)
-    
-    print("微信已运行，正在截图...")
-    
-    result = capture.capture_to_base64()
+    # 测试主屏截图（默认模式）
+    print("测试主屏整屏截图...")
+    result = capture.capture_to_base64(use_primary_screen=True)
     if result:
         base64_str, meta = result
-        print(f"截图成功!")
-        print(f"窗口信息: {meta}")
+        print(f"主屏截图成功!")
+        print(f"屏幕信息: {meta}")
         print(f"Base64 长度: {len(base64_str)}")
-        
-        # 保存到文件
-        import base64 as b64
-        with open("wechat_screenshot.png", "wb") as f:
-            f.write(b64.b64decode(base64_str))
-        print("已保存到 wechat_screenshot.png")
     else:
-        print("截图失败")
+        print("主屏截图失败")
+    
+    # 测试微信窗口截图（需要微信运行）
+    if capture.is_wechat_running():
+        print("\n微信已运行，测试窗口截图...")
+        result = capture.capture_to_base64(use_primary_screen=False)
+        if result:
+            base64_str, meta = result
+            print(f"窗口截图成功!")
+            print(f"窗口信息: {meta}")
+            print(f"Base64 长度: {len(base64_str)}")
+        else:
+            print("窗口截图失败")
+    else:
+        print("\n微信未运行，跳过窗口截图测试")
+    
+    # 如需本地落盘调试，请在 Server 侧查看 logs/screenshots/ 目录
 
